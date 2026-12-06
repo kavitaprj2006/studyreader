@@ -549,8 +549,11 @@ async function openDocument(id, updateHistory = true) {
     errorMessage.style.display = "none";
   }
   if (viewerToolbar) {
-    viewerToolbar.hidden = false;
-    viewerToolbar.style.display = "flex";
+    viewerToolbar.hidden = true;
+    viewerToolbar.style.display = "none";
+  }
+  if (totalPagesElement) {
+    totalPagesElement.textContent = "—";
   }
   if (loadingMessage) {
     loadingMessage.hidden = false;
@@ -628,18 +631,27 @@ async function loadSelectedPDF() {
     return;
   }
 
-  // Reset caches for fresh document context
+  // Reset caches and page counters for fresh document context
   summaryCache = {
     quick: null,
     detailed: null,
     takeaways: null
   };
   overviewCache = null;
+  pdfDocument = null;
+  totalPages = 0;
+  currentPage = 1;
+  if (totalPagesElement) totalPagesElement.textContent = "—";
+  if (currentPageInput) currentPageInput.value = "1";
+  if (previousButton) previousButton.disabled = true;
+  if (nextButton) nextButton.disabled = true;
 
   try {
     loadingMessage.hidden = false;
+    loadingMessage.style.display = "block";
     loadingMessage.textContent = "Loading document details...";
     errorMessage.hidden = true;
+    errorMessage.style.display = "none";
     pdfStatus.textContent = "Loading document details...";
 
     const response = await fetch(`${API_BASE_URL}/api/pdfs/${encodeURIComponent(currentPdfId)}`, {
@@ -648,13 +660,33 @@ async function loadSelectedPDF() {
     });
 
     if (response.status === 401) {
-      window.location.href = "../login/index.html";
+      showError("Your session has expired. Please log in again to view this document.", {
+        title: "Session Expired",
+        code: "SESSION_EXPIRED",
+        allowRetry: false,
+        showLoginButton: true
+      });
+      return;
+    }
+
+    if (response.status === 403) {
+      const errData = await response.json().catch(() => ({}));
+      showError(errData.message || "You do not have permission to access this document.", {
+        title: "Access Denied",
+        code: "ACCESS_DENIED",
+        allowRetry: false
+      });
       return;
     }
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({}));
-      throw new Error(errData.message || "The requested document could not be found.");
+      showError(errData.message || "The requested document could not be found.", {
+        title: response.status === 404 ? "Document Not Found" : "Document Unavailable",
+        code: response.status === 404 ? "NOT_FOUND" : "SERVER_ERROR",
+        allowRetry: response.status >= 500
+      });
+      return;
     }
 
     const data = await response.json();
@@ -667,15 +699,35 @@ async function loadSelectedPDF() {
 
     currentDocumentType = selectedDocumentData.fileType || "pdf";
 
+    // Handle incomplete/aborted presigned upload records before attempting PDF load
+    if (selectedDocumentData.incompleteUpload || selectedDocumentData.fileUrl === "pending" || !selectedDocumentData.fileUrl) {
+      showError(
+        "This document upload did not complete before reaching cloud storage (0 bytes stored). Please remove it from your library and upload the file again.",
+        {
+          title: "Incomplete Document Upload",
+          code: "INCOMPLETE_UPLOAD",
+          allowRetry: false,
+          showDeleteIncomplete: true
+        }
+      );
+      return;
+    }
+
     // Pre-load conversational chat history concurrently
     loadChatHistory();
 
+    let documentLoaded = false;
     if (currentDocumentType === "pdf") {
-      await loadPDFDocument(selectedDocumentData.fileUrl);
+      documentLoaded = await loadPDFDocument(selectedDocumentData.fileUrl);
     } else if (currentDocumentType === "docx" || currentDocumentType === "pptx") {
       await loadDocumentTextView();
+      documentLoaded = true;
     } else {
       throw new Error(`Unsupported document format: ${currentDocumentType}`);
+    }
+
+    if (!documentLoaded) {
+      return;
     }
 
     // Initialize StudyReader Listen Player and check Smart Resume
@@ -693,7 +745,16 @@ async function loadSelectedPDF() {
 
   } catch (error) {
     console.error("Failed to load document:", error);
-    showError(error.message || "Unable to open this document.");
+    const isNetworkErr = error instanceof TypeError && String(error.message || "").toLowerCase().includes("fetch");
+    showError(
+      isNetworkErr
+        ? "Unable to reach the StudyReader server. Please check your connection and retry."
+        : (error.message || "Unable to open this document."),
+      {
+        title: isNetworkErr ? "Connection Error" : "Document Error",
+        allowRetry: true
+      }
+    );
   }
 }
 
@@ -701,34 +762,159 @@ async function loadSelectedPDF() {
    LOAD PDF.JS DOCUMENT & CANVAS
    ============================================================ */
 
+async function fetchPdfBinaryWithRecovery(fileUrl) {
+  const buildTargetUrl = (urlPath) => (
+    urlPath.startsWith("http") ? urlPath : `${API_BASE_URL}${urlPath.startsWith("/") ? "" : "/"}${urlPath}`
+  );
+
+  let targetUrl = buildTargetUrl(fileUrl);
+  let res = await fetch(targetUrl, {
+    method: "GET",
+    credentials: targetUrl.startsWith(API_BASE_URL) || targetUrl.startsWith(window.location.origin) ? "include" : "omit"
+  });
+
+  // If an external signed URL expired (401/403), request a fresh short-lived signed URL and retry once
+  if ((res.status === 401 || res.status === 403) && targetUrl.startsWith("http") && !targetUrl.startsWith(API_BASE_URL) && currentPdfId) {
+    const refreshRes = await fetch(`${API_BASE_URL}/api/pdfs/${encodeURIComponent(currentPdfId)}/signed-url`, {
+      method: "GET",
+      credentials: "include"
+    });
+    if (refreshRes.ok) {
+      const refreshData = await refreshRes.json().catch(() => ({}));
+      if (refreshData.signedUrl) {
+        targetUrl = buildTargetUrl(refreshData.signedUrl);
+        res = await fetch(targetUrl, { method: "GET", credentials: "omit" });
+      }
+    }
+  }
+
+  return res;
+}
+
 async function loadPDFDocument(fileUrl) {
   try {
-    viewerToolbar.hidden = false;
-    canvas.hidden = false;
+    if (viewerToolbar) {
+      viewerToolbar.hidden = true;
+      viewerToolbar.style.display = "none";
+    }
+    canvas.hidden = true;
+    if (pageWrapper) pageWrapper.style.display = "none";
     documentText.hidden = true;
     canvasContainer.classList.remove("text-document-mode");
 
-    const pdfURL = `${API_BASE_URL}${fileUrl}`;
+    loadingMessage.hidden = false;
+    loadingMessage.style.display = "block";
+    loadingMessage.textContent = "Retrieving PDF file...";
+    pdfStatus.textContent = "Retrieving PDF...";
 
+    const res = await fetchPdfBinaryWithRecovery(fileUrl);
+
+    if (res.status === 401) {
+      showError("Your session has expired. Please log in again to open this PDF.", {
+        title: "Session Expired",
+        code: "SESSION_EXPIRED",
+        allowRetry: false,
+        showLoginButton: true
+      });
+      return false;
+    }
+
+    if (res.status === 403) {
+      const errData = await res.json().catch(() => ({}));
+      showError(errData.message || "Permission denied: you are not authorized to view this PDF.", {
+        title: "Access Denied",
+        code: "ACCESS_DENIED",
+        allowRetry: false
+      });
+      return false;
+    }
+
+    if (!res.ok) {
+      let errData = {};
+      const errCt = res.headers.get("content-type") || "";
+      if (errCt.includes("application/json")) {
+        errData = await res.json().catch(() => ({}));
+      }
+      const code = errData.code || (res.status === 503 ? "STORAGE_UNAVAILABLE" : res.status === 404 ? "FILE_NOT_FOUND" : "LOAD_FAILED");
+      const title =
+        code === "STORAGE_UNAVAILABLE" ? "Cloud Storage Unavailable" :
+        code === "INCOMPLETE_UPLOAD" ? "Incomplete Upload" :
+        code === "FILE_NOT_FOUND" ? "PDF File Not Found" :
+        "Unable to Load PDF";
+      showError(errData.message || `Failed to retrieve the PDF document (HTTP ${res.status}).`, {
+        title,
+        code,
+        allowRetry: code !== "INCOMPLETE_UPLOAD",
+        showDeleteIncomplete: code === "INCOMPLETE_UPLOAD"
+      });
+      return false;
+    }
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("application/json")) {
+      const jsonErr = await res.json().catch(() => ({}));
+      showError(jsonErr.message || "Unexpected server response while loading PDF.", {
+        title: "Unable to Load PDF",
+        code: jsonErr.code || "LOAD_FAILED",
+        allowRetry: true
+      });
+      return false;
+    }
+
+    const arrayBuffer = await res.arrayBuffer();
+    if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+      showError("The retrieved PDF file is empty (0 bytes). Please re-upload the document.", {
+        title: "Empty PDF File",
+        code: "EMPTY_FILE",
+        allowRetry: true
+      });
+      return false;
+    }
+
+    loadingMessage.textContent = "Rendering PDF pages...";
     pdfDocument = await pdfjsLib.getDocument({
-      url: pdfURL,
-      withCredentials: true
+      data: new Uint8Array(arrayBuffer)
     }).promise;
+
+    if (!pdfDocument || !pdfDocument.numPages || pdfDocument.numPages < 1) {
+      throw new Error("PDF document has no readable pages.");
+    }
 
     totalPages = pdfDocument.numPages;
     totalPagesElement.textContent = totalPages;
     currentPage = 1;
     currentPageInput.value = currentPage;
 
+    if (viewerToolbar) {
+      viewerToolbar.hidden = false;
+      viewerToolbar.style.display = "flex";
+    }
+    canvas.hidden = false;
+    canvas.style.display = "block";
+    if (pageWrapper) pageWrapper.style.display = "block";
+
     pdfStatus.textContent = `${totalPages} page${totalPages === 1 ? "" : "s"}`;
     loadingMessage.hidden = true;
 
     updateNavigation();
     await renderPage(currentPage);
+    return true;
 
   } catch (error) {
     console.error("PDF loading error:", error);
-    showError("Unable to render the PDF file.");
+    pdfDocument = null;
+    totalPages = 0;
+    const isNetworkErr = error instanceof TypeError && String(error.message || "").toLowerCase().includes("fetch");
+    showError(
+      isNetworkErr
+        ? "Could not connect to the document server while downloading the PDF. Please check your connection and retry."
+        : "Unable to parse or render this PDF file. The file may be corrupted or unsupported.",
+      {
+        title: isNetworkErr ? "Connection Error" : "PDF Rendering Error",
+        allowRetry: true
+      }
+    );
+    return false;
   }
 }
 
@@ -778,6 +964,7 @@ async function renderPage(pageNumber) {
     // Render Text Layer for Native Text Selection
     if (textLayerDiv && pdfjsLib.renderTextLayer) {
       textLayerDiv.innerHTML = "";
+      textLayerDiv.style.setProperty("--scale-factor", String(viewport.scale));
       textLayerDiv.style.width = `${viewport.width}px`;
       textLayerDiv.style.height = `${viewport.height}px`;
 
@@ -1942,7 +2129,7 @@ async function loadDocumentTextView() {
       `;
       pdfStatus.textContent = "Processing...";
       setTimeout(() => {
-        if (currentFileType !== "pdf") loadDocumentTextView();
+        if (currentDocumentType !== "pdf") loadDocumentTextView();
       }, 3000);
       return;
     }
@@ -2104,13 +2291,90 @@ function formatMarkdown(text) {
    ERROR HANDLING (RESERVED STRICTLY FOR FATAL DOCUMENT FAILURES)
    ============================================================ */
 
-function showError(message) {
+function showError(message, options = {}) {
+  const {
+    title = "Document Error",
+    allowRetry = true,
+    showLoginButton = false,
+    showDeleteIncomplete = false
+  } = options;
+
   loadingMessage.hidden = true;
+  loadingMessage.style.display = "none";
   canvas.hidden = true;
+  canvas.style.display = "none";
   if (pageWrapper) pageWrapper.style.display = "none";
+  if (viewerToolbar) {
+    viewerToolbar.hidden = true;
+    viewerToolbar.style.display = "none";
+  }
+  if (totalPagesElement) totalPagesElement.textContent = "—";
+  if (previousButton) previousButton.disabled = true;
+  if (nextButton) nextButton.disabled = true;
+
   errorMessage.hidden = false;
-  errorMessage.textContent = message;
-  pdfStatus.textContent = "Document Error";
+  errorMessage.style.display = "block";
+  errorMessage.innerHTML = `
+    <div style="max-width: 520px; margin: 40px auto; background: #fff; border: 1px solid #fecaca; border-radius: 14px; padding: 28px 24px; text-align: center; box-shadow: 0 4px 16px rgba(15,23,42,0.06);">
+      <div style="font-size: 34px; margin-bottom: 10px;">⚠️</div>
+      <h3 style="margin: 0 0 8px 0; font-size: 18px; color: #b91c1c; font-weight: 700;">${escapeHTML(title)}</h3>
+      <p style="margin: 0 0 20px 0; font-size: 14px; line-height: 1.55; color: #475569; font-weight: 500;">${escapeHTML(message)}</p>
+      <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
+        ${allowRetry ? `<button type="button" id="btn-pdf-retry-load" class="btn-sm primary" style="padding: 8px 16px; cursor: pointer;">↻ Retry Loading</button>` : ""}
+        ${showLoginButton ? `<button type="button" id="btn-pdf-login-redirect" class="btn-sm primary" style="padding: 8px 16px; cursor: pointer;">Log In Again</button>` : ""}
+        ${showDeleteIncomplete && currentPdfId ? `<button type="button" id="btn-pdf-delete-incomplete" class="btn-sm" style="padding: 8px 16px; cursor: pointer; color: #dc2626; border-color: #fecaca; background: #fef2f2;">🗑 Delete Incomplete Entry</button>` : ""}
+        <button type="button" id="btn-pdf-error-library" class="btn-sm" style="padding: 8px 16px; cursor: pointer;">← Back to Library</button>
+      </div>
+    </div>
+  `;
+
+  pdfStatus.textContent = title;
+
+  const retryBtn = document.getElementById("btn-pdf-retry-load");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", () => {
+      if (currentPdfId) loadSelectedPDF();
+    });
+  }
+
+  const loginBtn = document.getElementById("btn-pdf-login-redirect");
+  if (loginBtn) {
+    loginBtn.addEventListener("click", () => {
+      window.location.href = "../login/index.html";
+    });
+  }
+
+  const libBtn = document.getElementById("btn-pdf-error-library");
+  if (libBtn) {
+    libBtn.addEventListener("click", () => {
+      window.location.href = "../library/index.html";
+    });
+  }
+
+  const delBtn = document.getElementById("btn-pdf-delete-incomplete");
+  if (delBtn && currentPdfId) {
+    delBtn.addEventListener("click", async () => {
+      delBtn.disabled = true;
+      delBtn.textContent = "Deleting...";
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/pdfs/${encodeURIComponent(currentPdfId)}`, {
+          method: "DELETE",
+          credentials: "include"
+        });
+        if (res.ok) {
+          window.location.href = "../library/index.html";
+          return;
+        }
+        const err = await res.json().catch(() => ({}));
+        alert(err.message || "Could not delete entry.");
+      } catch (e) {
+        alert("Network error while deleting entry.");
+      } finally {
+        delBtn.disabled = false;
+        delBtn.textContent = "🗑 Delete Incomplete Entry";
+      }
+    });
+  }
 }
 
 function escapeHTML(str) {
@@ -2436,50 +2700,195 @@ async function handleWorkspaceUploadSubmit(e) {
   }
 
   const file = inputWorkspaceFile.files[0];
+  if (file.size > 25 * 1024 * 1024) {
+    alert("File exceeds the 25MB maximum upload limit.");
+    return;
+  }
+
   const subjectId = selectWorkspaceSubject ? selectWorkspaceSubject.value : "";
   const category = selectWorkspaceCategory ? selectWorkspaceCategory.value : "resource";
 
-  const formData = new FormData();
-  formData.append("pdf", file);
-  if (subjectId) formData.append("subjectId", subjectId);
-  formData.append("category", category);
+  const setStatus = (bg, color, text) => {
+    if (!workspaceUploadStatus) return;
+    workspaceUploadStatus.style.display = "block";
+    workspaceUploadStatus.style.background = bg;
+    workspaceUploadStatus.style.color = color;
+    workspaceUploadStatus.textContent = text;
+  };
 
   if (btnSubmitWorkspaceUpload) {
     btnSubmitWorkspaceUpload.disabled = true;
     btnSubmitWorkspaceUpload.textContent = "Uploading & Processing...";
   }
 
-  if (workspaceUploadStatus) {
-    workspaceUploadStatus.style.display = "block";
-    workspaceUploadStatus.style.background = "#eef2ff";
-    workspaceUploadStatus.style.color = "#4338ca";
-    workspaceUploadStatus.textContent = "Uploading document and preparing AI study space...";
-  }
+  setStatus("#eef2ff", "#4338ca", "Preparing secure document upload...");
+
+  const apiBase = window.API_BASE_URL || "http://127.0.0.1:3000";
+  let uploadedId = null;
 
   try {
-    const apiBase = window.API_BASE_URL || "http://127.0.0.1:3000";
-    const res = await fetch(`${apiBase}/api/pdfs/upload`, {
-      method: "POST",
-      credentials: "include",
-      body: formData
-    });
+    let shouldTryMultipartFallback = true;
 
-    const data = await res.json();
+    // 1. Attempt Direct-to-Cloud Upload (supports files > 4.5MB on Vercel)
+    let createdPendingPdfId = null;
+    try {
+      const presignedRes = await fetch(`${apiBase}/api/storage/presigned-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          filename: file.name,
+          contentType: file.type || "application/pdf",
+          subjectId: (subjectId && subjectId !== "auto") ? subjectId : null,
+          category: category || "resource"
+        })
+      });
 
-    if (!res.ok) {
-      throw new Error(data.message || "Failed to upload document.");
+      if (presignedRes.status === 401) {
+        alert("Your session has expired. Please log in again.");
+        window.location.href = "../login/index.html";
+        return;
+      }
+
+      if (presignedRes.ok) {
+        const presignedData = await presignedRes.json();
+        if (presignedData.success && presignedData.uploadUrl) {
+          createdPendingPdfId = presignedData.pdfId;
+          setStatus("#eef2ff", "#4338ca", "Uploading file to private cloud storage...");
+
+          const uploadTargetUrl = presignedData.uploadUrl.startsWith("http")
+            ? presignedData.uploadUrl
+            : `${apiBase}${presignedData.uploadUrl}`;
+
+          const putHeaders = Object.assign({}, presignedData.headers || {});
+          if (!putHeaders["Content-Type"]) {
+            putHeaders["Content-Type"] = file.type || "application/pdf";
+          }
+
+          const directUploadRes = await fetch(uploadTargetUrl, {
+            method: presignedData.method || "PUT",
+            headers: putHeaders,
+            body: file
+          });
+
+          if (!directUploadRes.ok) {
+            const errTxt = await directUploadRes.text().catch(() => "");
+            throw new Error(`Cloud storage upload failed (${directUploadRes.status}): ${errTxt.slice(0, 100)}`);
+          }
+
+          setStatus("#eef2ff", "#4338ca", "Finalizing upload & preparing AI study space...");
+
+          const finalizeRes = await fetch(`${apiBase}/api/storage/finalize-upload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify({
+              pdfId: presignedData.pdfId,
+              storagePath: presignedData.storagePath
+            })
+          });
+
+          const finalizeData = await finalizeRes.json().catch(() => ({}));
+          if (!finalizeRes.ok) {
+            throw new Error(finalizeData.message || "Failed to finalize document processing.");
+          }
+
+          uploadedId = finalizeData.pdf?.id || presignedData.pdfId;
+          createdPendingPdfId = null;
+          shouldTryMultipartFallback = false;
+        }
+      } else {
+        const errData = await presignedRes.json().catch(() => ({}));
+        if (presignedRes.status === 503 || errData.code === "STORAGE_UNAVAILABLE" || presignedRes.status === 400 || presignedRes.status === 403) {
+          shouldTryMultipartFallback = false;
+          throw new Error(errData.message || "Cloud document storage is temporarily unavailable.");
+        }
+      }
+    } catch (directErr) {
+      if (createdPendingPdfId) {
+        await fetch(`${apiBase}/api/storage/abort-upload`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ pdfId: createdPendingPdfId })
+        }).catch(() => {});
+      }
+
+      if (!shouldTryMultipartFallback || file.size > 4 * 1024 * 1024) {
+        throw directErr;
+      }
+      console.warn("Direct upload fallback triggered:", directErr.message);
     }
 
-    const uploadedId = data.pdf?.id || data.id;
+    // 2. Multipart upload fallback for smaller files when direct upload was skipped
+    if (!uploadedId && shouldTryMultipartFallback) {
+      setStatus("#eef2ff", "#4338ca", "Uploading document and preparing AI study space...");
+
+      const formData = new FormData();
+      formData.append("pdf", file);
+      if (subjectId && subjectId !== "auto") {
+        formData.append("subjectId", subjectId);
+        formData.append("autoDetectSubject", "false");
+      } else {
+        formData.append("autoDetectSubject", "true");
+      }
+      formData.append("category", category || "resource");
+
+      const res = await fetch(`${apiBase}/api/pdfs/upload`, {
+        method: "POST",
+        credentials: "include",
+        body: formData
+      });
+
+      if (res.status === 401) {
+        alert("Your session has expired. Please log in again.");
+        window.location.href = "../login/index.html";
+        return;
+      }
+
+      let data;
+      const resContentType = res.headers.get("content-type") || "";
+      if (resContentType.includes("application/json")) {
+        data = await res.json();
+      } else {
+        const text = await res.text();
+        if (res.status === 413 || text.includes("FUNCTION_PAYLOAD_TOO_LARGE") || text.includes("Payload Too Large")) {
+          throw new Error("File exceeds serverless payload size limit (4.5MB). Direct cloud upload is required.");
+        }
+        throw new Error(`Upload failed (${res.status}): ${text.slice(0, 100)}`);
+      }
+
+      if (res.status === 409 && data.duplicate) {
+        if (window.StudyReaderDuplicateUpload) {
+          window.StudyReaderDuplicateUpload.show({
+            pendingUpload: data.pendingUpload,
+            existingPdf: data.existingPdf,
+            onSuccess: async (dupRes) => {
+              const targetId = dupRes?.pdf?.id || data.existingPdf?.id;
+              if (modalWorkspaceUpload) {
+                if (typeof modalWorkspaceUpload.close === "function") modalWorkspaceUpload.close();
+                else modalWorkspaceUpload.removeAttribute("open");
+              }
+              if (targetId) openDocument(targetId);
+            }
+          });
+          return;
+        }
+        throw new Error(data.message || "A document with this filename already exists.");
+      }
+
+      if (!res.ok) {
+        throw new Error(data.message || "Failed to upload document.");
+      }
+
+      uploadedId = data.pdf?.id || data.id;
+    }
+
     if (!uploadedId) {
       throw new Error("Upload succeeded but no document ID returned.");
     }
 
-    if (workspaceUploadStatus) {
-      workspaceUploadStatus.style.background = "#ecfdf5";
-      workspaceUploadStatus.style.color = "#059669";
-      workspaceUploadStatus.textContent = "Document ready! Opening...";
-    }
+    setStatus("#ecfdf5", "#059669", "Document ready! Opening...");
 
     setTimeout(() => {
       if (modalWorkspaceUpload) {
@@ -2489,21 +2898,13 @@ async function handleWorkspaceUploadSubmit(e) {
           modalWorkspaceUpload.removeAttribute("open");
         }
       }
-      if (btnSubmitWorkspaceUpload) {
-        btnSubmitWorkspaceUpload.disabled = false;
-        btnSubmitWorkspaceUpload.textContent = "Upload & Open Document";
-      }
       openDocument(uploadedId);
-    }, 400);
+    }, 350);
 
   } catch (err) {
     console.error("Workspace upload error:", err);
-    if (workspaceUploadStatus) {
-      workspaceUploadStatus.style.display = "block";
-      workspaceUploadStatus.style.background = "#fff1f2";
-      workspaceUploadStatus.style.color = "#dc2626";
-      workspaceUploadStatus.textContent = err.message || "Upload failed. Please try again.";
-    }
+    setStatus("#fff1f2", "#dc2626", err.message || "Upload failed. Please try again.");
+  } finally {
     if (btnSubmitWorkspaceUpload) {
       btnSubmitWorkspaceUpload.disabled = false;
       btnSubmitWorkspaceUpload.textContent = "Upload & Open Document";

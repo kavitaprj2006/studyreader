@@ -143,7 +143,7 @@
         }
       } else {
         if (completion) {
-          await completion();
+          await completion(result);
         }
       }
     } catch (error) {

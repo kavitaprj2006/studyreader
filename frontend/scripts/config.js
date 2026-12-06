@@ -32,6 +32,9 @@
       window.location.protocol === "file:";
 
     if (isLocalhost) {
+      if (window.location.port === "3000" && window.location.origin) {
+        return window.location.origin;
+      }
       return LOCAL_BACKEND_URL;
     }
 

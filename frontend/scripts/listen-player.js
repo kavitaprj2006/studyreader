@@ -54,7 +54,19 @@
      * Mounts the Listen Player into the DOM and sets up event listeners.
      */
     init(options = {}) {
-      this.documentId = options.documentId;
+      const incomingDocId = options.documentId;
+      const docChanged = String(this.documentId || "") !== String(incomingDocId || "");
+
+      this.stop();
+      if (docChanged) {
+        this.blocks = [];
+        this.currentBlockIndex = 0;
+        this.currentSentenceIndex = 0;
+        this.historyLoaded = false;
+        this.audioPreloadCache.clear();
+      }
+
+      this.documentId = incomingDocId;
       this.onPageChangeCallback = options.onPageChange || null;
       this.pendingInitialPage = options.currentPage || options.initialPage || 1;
 
@@ -476,24 +488,29 @@
         });
       }
 
-      // Click outside popovers to close
-      document.addEventListener("click", (e) => {
-        if (el.settingsPopover && el.settingsPopover.classList.contains("open")) {
-          if (!el.settingsPopover.contains(e.target) && e.target !== el.btnSettings) {
-            el.settingsPopover.classList.remove("open");
+      // Click outside popovers to close (bind once globally)
+      if (!this._outsideClickBound) {
+        this._outsideClickBound = true;
+        document.addEventListener("click", (e) => {
+          const curEl = this.elements;
+          if (!curEl) return;
+          if (curEl.settingsPopover && curEl.settingsPopover.classList.contains("open")) {
+            if (!curEl.settingsPopover.contains(e.target) && e.target !== curEl.btnSettings) {
+              curEl.settingsPopover.classList.remove("open");
+            }
           }
-        }
-        if (el.drawer && el.drawer.classList.contains("open")) {
-          if (!el.drawer.contains(e.target) && e.target !== el.btnBookmark) {
-            el.drawer.classList.remove("open");
+          if (curEl.drawer && curEl.drawer.classList.contains("open")) {
+            if (!curEl.drawer.contains(e.target) && e.target !== curEl.btnBookmark) {
+              curEl.drawer.classList.remove("open");
+            }
           }
-        }
-        if (el.cardsDrawer && el.cardsDrawer.classList.contains("open")) {
-          if (!el.cardsDrawer.contains(e.target) && e.target !== el.btnFlashcards) {
-            el.cardsDrawer.classList.remove("open");
+          if (curEl.cardsDrawer && curEl.cardsDrawer.classList.contains("open")) {
+            if (!curEl.cardsDrawer.contains(e.target) && e.target !== curEl.btnFlashcards) {
+              curEl.cardsDrawer.classList.remove("open");
+            }
           }
-        }
-      });
+        });
+      }
 
       // AI Explain current sentence
       el.btnAiExplain.addEventListener("click", () => this.explainCurrentSentence());
@@ -517,6 +534,8 @@
      * Binds HTML5 Audio events for progress tracking and natural chunk advance.
      */
     bindAudioEvents() {
+      if (this._audioEventsBound) return;
+      this._audioEventsBound = true;
       this.audio.addEventListener("timeupdate", () => {
         if (!this.audio.duration) return;
         const current = this.audio.currentTime;
@@ -754,7 +773,8 @@
         if (statusEl) statusEl.textContent = `🔊 Testing Cloudflare Neural Voice: ${voiceName}...`;
 
         try {
-          const res = await fetch(`${API_BASE_URL}/api/listen/document/0/synthesize`, {
+          const previewDocId = this.documentId || 0;
+          const res = await fetch(`${API_BASE_URL}/api/listen/document/${encodeURIComponent(previewDocId)}/synthesize`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             credentials: "include",
@@ -1104,7 +1124,9 @@
       this.isPlaying = false;
       this.isPaused = true;
       this.playWhenReady = false;
-      this.elements.btnPlayToggle.textContent = "▶";
+      if (this.elements && this.elements.btnPlayToggle) {
+        this.elements.btnPlayToggle.textContent = "▶";
+      }
 
       if (this.sentencePauseTimer) {
         clearTimeout(this.sentencePauseTimer);
@@ -1134,14 +1156,16 @@
       this.isPlaying = false;
       this.isPaused = false;
       this.playWhenReady = false;
-      this.elements.btnPlayToggle.textContent = "▶";
+      if (this.elements && this.elements.btnPlayToggle) {
+        this.elements.btnPlayToggle.textContent = "▶";
+      }
 
       if (this.sentencePauseTimer) {
         clearTimeout(this.sentencePauseTimer);
         this.sentencePauseTimer = null;
       }
 
-      if (this.elements.btnContinuePage) {
+      if (this.elements && this.elements.btnContinuePage) {
         this.elements.btnContinuePage.style.display = "none";
       }
       this.nextPendingPageNum = null;
@@ -1173,8 +1197,12 @@
       window._activeSpeechUtterance = null;
 
       this.clearHighlights();
-      this.elements.sliderFill.style.width = "0%";
-      this.elements.timeElapsed.textContent = "0:00";
+      if (this.elements && this.elements.sliderFill) {
+        this.elements.sliderFill.style.width = "0%";
+      }
+      if (this.elements && this.elements.timeElapsed) {
+        this.elements.timeElapsed.textContent = "0:00";
+      }
     }
 
     /**

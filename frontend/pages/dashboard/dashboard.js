@@ -478,6 +478,8 @@ if (uploadStudentDocForm) {
     try {
       let uploadedSuccessfully = false;
       let uploadedDocName = file.name;
+      let shouldTryMultipartFallback = true;
+      let createdPendingPdfId = null;
 
       // 1. Attempt Direct-to-Cloud Upload
       try {
@@ -493,9 +495,16 @@ if (uploadStudentDocForm) {
           })
         });
 
+        if (presignedRes.status === 401) {
+          alert("Your session has expired. Please log in again.");
+          window.location.href = "../login/index.html";
+          return;
+        }
+
         if (presignedRes.ok) {
           const presignedData = await presignedRes.json();
           if (presignedData.success && presignedData.uploadUrl) {
+            createdPendingPdfId = presignedData.pdfId;
             const uploadTargetUrl = presignedData.uploadUrl.startsWith("http")
               ? presignedData.uploadUrl
               : `${API_BASE_URL}${presignedData.uploadUrl}`;
@@ -540,19 +549,36 @@ if (uploadStudentDocForm) {
             }
 
             uploadedDocName = finalizeData.pdf?.originalFilename || file.name;
+            createdPendingPdfId = null;
             uploadedSuccessfully = true;
+            shouldTryMultipartFallback = false;
+          }
+        } else {
+          const errData = await presignedRes.json().catch(() => ({}));
+          if (presignedRes.status === 403 || presignedRes.status === 400 || presignedRes.status === 503 || errData.code === "STORAGE_UNAVAILABLE") {
+            shouldTryMultipartFallback = false;
+            alert(errData.message || "Unable to upload document to cloud storage.");
+            return;
           }
         }
       } catch (directErr) {
+        if (createdPendingPdfId) {
+          await fetch(`${API_BASE_URL}/api/storage/abort-upload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify({ pdfId: createdPendingPdfId })
+          }).catch(() => {});
+        }
         console.warn("Direct upload fallback triggered:", directErr.message);
-        if (file.size > 4 * 1024 * 1024) {
+        if (!shouldTryMultipartFallback || file.size > 4 * 1024 * 1024) {
           alert(directErr.message || "File upload failed. Please verify your connection and try again.");
           return;
         }
       }
 
       // 2. Standard multipart upload fallback
-      if (!uploadedSuccessfully) {
+      if (!uploadedSuccessfully && shouldTryMultipartFallback) {
         const formData = new FormData();
         formData.append("pdf", file);
         if (subjectId) formData.append("subjectId", subjectId);
@@ -563,6 +589,12 @@ if (uploadStudentDocForm) {
           credentials: "include",
           body: formData
         });
+
+        if (res.status === 401) {
+          alert("Your session has expired. Please log in again.");
+          window.location.href = "../login/index.html";
+          return;
+        }
 
         let data;
         const resContentType = res.headers.get("content-type");

@@ -906,6 +906,33 @@ async function getDocumentLocalPath(document) {
   throw new Error(`Document file not found: ${document.original_filename || document.filename}`);
 }
 
+function isStorageUnavailableError(error) {
+  if (!error) return false;
+  if (error.code === "STORAGE_UNAVAILABLE" || error.statusCode === 503) return true;
+  const msg = String(error.message || "").toLowerCase();
+  const causeCode = error.cause?.code || error.causeCode || "";
+  return (
+    ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ETIMEDOUT", "ECONNRESET", "EHOSTUNREACH"].includes(causeCode) ||
+    msg.includes("fetch failed") ||
+    msg.includes("temporarily unreachable") ||
+    msg.includes("storage_unavailable")
+  );
+}
+
+function sendStorageOrServerError(res, error, defaultMessage) {
+  if (isStorageUnavailableError(error)) {
+    return res.status(503).json({
+      success: false,
+      code: "STORAGE_UNAVAILABLE",
+      message: "Cloud document storage is currently unreachable or paused. Please retry shortly or verify that the storage project is active."
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    message: error?.message ? `${defaultMessage}: ${error.message}` : defaultMessage
+  });
+}
+
 function moveFile(source, destination) {
   if (fs.existsSync(destination)) {
     throw new Error("A file with the generated upload name already exists.");
@@ -995,6 +1022,7 @@ app.post("/api/pdfs/upload", upload.single("pdf"), async (req, res) => {
   let finalFilePath = null;
   let fileMovedToPublicDirectory = false;
   let fileSavedInDatabase = false;
+  let uploadedCloudPath = null;
 
   try {
     // ----------------------------------------------------------
@@ -1122,6 +1150,7 @@ app.post("/api/pdfs/upload", upload.single("pdf"), async (req, res) => {
       FROM pdfs
       WHERE user_id = $1
         AND LOWER(original_filename) = LOWER($2)
+        AND NOT (file_url = 'pending' AND COALESCE(file_size, 0) = 0)
       ORDER BY created_at DESC
       LIMIT 1
       `,
@@ -1210,6 +1239,7 @@ app.post("/api/pdfs/upload", upload.single("pdf"), async (req, res) => {
         category
       }
     );
+    uploadedCloudPath = cloudUpload?.storagePath || null;
 
     const insertResult = await pool.query(
       `
@@ -1297,10 +1327,10 @@ app.post("/api/pdfs/upload", upload.single("pdf"), async (req, res) => {
       });
 
       // Notify enrolled students if uploaded to a classroom
-      if (classroomId) {
+      if (pdf.classroom_id) {
         try {
           await notifyClassroomStudents({
-            classroomId: Number(classroomId),
+            classroomId: Number(pdf.classroom_id),
             resourceId: pdf.id,
             resourceTitle: pdf.original_filename,
             teacherId: userId,
@@ -1336,6 +1366,7 @@ app.post("/api/pdfs/upload", upload.single("pdf"), async (req, res) => {
         originalFilename: pdf.original_filename,
         fileUrl: pdf.file_url,
         fileSize: pdf.file_size,
+        incompleteUpload: Boolean(pdf.file_url === "pending" && Number(pdf.file_size || 0) === 0),
         fileType: getFileType(pdf.original_filename || pdf.filename),
         pageCount: pdf.page_count,
         processingStatus: pdf.processing_status,
@@ -1371,10 +1402,13 @@ app.post("/api/pdfs/upload", upload.single("pdf"), async (req, res) => {
       fs.unlinkSync(finalFilePath);
     }
 
-    return res.status(500).json({
-      success: false,
-      message: error?.message ? `Unable to upload document: ${error.message}` : "Unable to upload document."
-    });
+    if (!fileSavedInDatabase && uploadedCloudPath) {
+      try {
+        await cloudStorage.deleteFile(uploadedCloudPath);
+      } catch (_) {}
+    }
+
+    return sendStorageOrServerError(res, error, "Unable to upload document");
   }
 });
 
@@ -1572,10 +1606,10 @@ app.post("/api/pdfs/duplicate/keep-both", requireAuth, async (req, res) => {
       });
 
       // Notify enrolled students if uploaded to a classroom
-      if (classroomId) {
+      if (pdf.classroom_id) {
         try {
           await notifyClassroomStudents({
-            classroomId: Number(classroomId),
+            classroomId: Number(pdf.classroom_id),
             resourceId: pdf.id,
             resourceTitle: pdf.original_filename,
             teacherId: userId,
@@ -1610,6 +1644,7 @@ app.post("/api/pdfs/duplicate/keep-both", requireAuth, async (req, res) => {
         originalFilename: pdf.original_filename,
         fileUrl: pdf.file_url,
         fileSize: pdf.file_size,
+        incompleteUpload: Boolean(pdf.file_url === "pending" && Number(pdf.file_size || 0) === 0),
         fileType: getFileType(pdf.original_filename || pdf.filename),
         pageCount: pdf.page_count,
         processingStatus: pdf.processing_status,
@@ -1850,6 +1885,7 @@ app.post("/api/pdfs/duplicate/replace", requireAuth, async (req, res) => {
         originalFilename: pdf.original_filename,
         fileUrl: pdf.file_url,
         fileSize: pdf.file_size,
+        incompleteUpload: Boolean(pdf.file_url === "pending" && Number(pdf.file_size || 0) === 0),
         fileType: getFileType(pdf.original_filename || pdf.filename),
         pageCount: pdf.page_count,
         processingStatus: pdf.processing_status,
@@ -1958,6 +1994,7 @@ app.get("/api/pdfs", requireAuth, async (req, res) => {
         originalFilename: pdf.original_filename,
         fileUrl: pdf.file_url,
         fileSize: pdf.file_size,
+        incompleteUpload: Boolean(pdf.file_url === "pending" && Number(pdf.file_size || 0) === 0),
         fileType: getFileType(pdf.original_filename || pdf.filename),
         pageCount: pdf.page_count,
         processingStatus: pdf.processing_status,
@@ -2084,6 +2121,7 @@ app.get("/api/pdfs/:id", requireAuth, async (req, res) => {
         originalFilename: document.original_filename,
         fileUrl: document.file_url,
         fileSize: document.file_size,
+        incompleteUpload: Boolean(document.file_url === "pending" && Number(document.file_size || 0) === 0),
         fileType: getFileType(document.original_filename || document.filename),
         pageCount: document.page_count,
         overview: document.overview,
@@ -2238,6 +2276,7 @@ app.get("/api/pdfs/:id/file", requireAuth, async (req, res) => {
     if (!document) {
       return res.status(404).json({
         success: false,
+        code: "NOT_FOUND",
         message: "Document not found or access denied."
       });
     }
@@ -2255,51 +2294,83 @@ app.get("/api/pdfs/:id/file", requireAuth, async (req, res) => {
     const safeOriginalName = (document.original_filename || document.filename || "document.pdf")
       .replace(/["\r\n]/g, "");
 
-    res.setHeader("Content-Type", mimeType);
-    res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(safeOriginalName)}"`);
-    res.setHeader("Cache-Control", "private, no-cache, no-store, must-revalidate");
+    const setFileHeaders = (contentLength) => {
+      res.setHeader("Content-Type", mimeType);
+      res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(safeOriginalName)}"`);
+      res.setHeader("Cache-Control", "private, no-cache, no-store, must-revalidate");
+      if (contentLength && Number(contentLength) > 0) {
+        res.setHeader("Content-Length", String(contentLength));
+      }
+    };
 
-    if (document.file_size) {
-      res.setHeader("Content-Length", document.file_size);
+    // 1. Check local uploadDir fallback first if present on disk
+    let localFilePath = null;
+    if (document.filename) {
+      const candidate = path.resolve(uploadDir, document.filename);
+      if (isSafeUploadFilename(document.filename) &&
+          path.dirname(candidate) === path.resolve(uploadDir) &&
+          fs.existsSync(candidate)) {
+        localFilePath = candidate;
+      }
     }
 
-    // 1. Try Cloud Storage stream if storage_path is recorded
+    // 2. Try Cloud Storage stream if storage_path is recorded
+    let cloudUnreachable = false;
     if (document.storage_path) {
-      const existsInCloud = await cloudStorage.fileExists(document.storage_path);
-      if (existsInCloud) {
+      const head = await cloudStorage.headObject(document.storage_path);
+      if (head && head.exists) {
+        const expectedSize = head.size > 0 ? head.size : Number(document.file_size || 0);
+        setFileHeaders(expectedSize);
         const stream = cloudStorage.getFileStream(document.storage_path);
         stream.on("error", (err) => {
           console.error("Cloud storage stream error:", err);
           if (!res.headersSent) {
-            res.status(500).json({ success: false, message: "Error streaming document from cloud storage." });
+            return sendStorageOrServerError(res, err, "Error streaming document from cloud storage");
           }
+          try { res.destroy(); } catch (_) {}
         });
         return stream.pipe(res);
       }
+      if (head && head.unreachable) {
+        cloudUnreachable = true;
+      }
     }
 
-    // 2. Fallback to local uploadDir if file is stored locally
-    if (document.filename) {
-      const localPath = path.resolve(uploadDir, document.filename);
-      if (isSafeUploadFilename(document.filename) &&
-          path.dirname(localPath) === path.resolve(uploadDir) &&
-          fs.existsSync(localPath)) {
-        return fs.createReadStream(localPath).pipe(res);
-      }
+    // 3. Stream from local uploadDir if available
+    if (localFilePath) {
+      const stats = fs.statSync(localFilePath);
+      setFileHeaders(stats.size);
+      return fs.createReadStream(localFilePath).pipe(res);
+    }
+
+    // 4. Detect incomplete/aborted presigned upload record (e.g., 0-byte pending row)
+    if (document.file_url === "pending" && Number(document.file_size || 0) === 0) {
+      return res.status(404).json({
+        success: false,
+        code: "INCOMPLETE_UPLOAD",
+        message: "This document upload did not complete before reaching storage. Please remove this entry and upload the document again."
+      });
+    }
+
+    // 5. Distinguish cloud storage outage from missing file
+    if (cloudUnreachable) {
+      return res.status(503).json({
+        success: false,
+        code: "STORAGE_UNAVAILABLE",
+        message: "Cloud document storage is currently unreachable or paused. Existing files cannot be retrieved right now. Please try again later."
+      });
     }
 
     return res.status(404).json({
       success: false,
+      code: "FILE_NOT_FOUND",
       message: "Physical document file was not found in cloud or local storage."
     });
 
   } catch (error) {
     console.error("Document stream error:", error);
     if (!res.headersSent) {
-      return res.status(500).json({
-        success: false,
-        message: "Failed to stream document."
-      });
+      return sendStorageOrServerError(res, error, "Failed to stream document");
     }
   }
 });
@@ -2315,11 +2386,38 @@ app.get("/api/pdfs/:id/signed-url", requireAuth, async (req, res) => {
     if (!document) {
       return res.status(404).json({
         success: false,
+        code: "NOT_FOUND",
         message: "Document not found or access denied."
       });
     }
 
+    if (document.file_url === "pending" && Number(document.file_size || 0) === 0) {
+      return res.status(404).json({
+        success: false,
+        code: "INCOMPLETE_UPLOAD",
+        message: "This document upload did not complete before reaching storage."
+      });
+    }
+
     const storagePath = document.storage_path || `documents/${document.user_id}/${document.filename}`;
+    const head = await cloudStorage.headObject(storagePath);
+
+    if (head && head.unreachable) {
+      return res.status(503).json({
+        success: false,
+        code: "STORAGE_UNAVAILABLE",
+        message: "Cloud document storage is currently unreachable or paused. Unable to generate download URL."
+      });
+    }
+
+    if (!head || !head.exists) {
+      return res.status(404).json({
+        success: false,
+        code: "FILE_NOT_FOUND",
+        message: "Document file was not found in cloud storage."
+      });
+    }
+
     const signedUrl = await cloudStorage.getSignedUrl(storagePath, {
       expiresInMinutes: 15,
       filename: document.original_filename || document.filename
@@ -2330,26 +2428,24 @@ app.get("/api/pdfs/:id/signed-url", requireAuth, async (req, res) => {
       documentId: document.id,
       originalFilename: document.original_filename || document.filename,
       signedUrl,
-      expiresInMinutes: 15
+      expiresInMinutes: 15,
+      storageProvider: cloudStorage.getStorageProviderName()
     });
 
   } catch (error) {
     console.error("Generate signed URL error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Unable to generate signed URL."
-    });
+    return sendStorageOrServerError(res, error, "Unable to generate signed URL");
   }
 });
 
 // ============================================================
-// CLOUD STORAGE & DIRECT UPLOAD API (Cloudflare R2 & Fallback)
+// CLOUD STORAGE & DIRECT UPLOAD API (Supabase, R2 & Fallback)
 // ============================================================
 
 // 1. Request Presigned Upload URL (Client-to-Storage direct upload)
 app.post("/api/storage/presigned-upload", requireAuth, async (req, res) => {
   try {
-    const { filename, contentType = "application/pdf", classroomId, subjectId, category = "resource", academicYear, semester } = req.body;
+    let { filename, contentType = "application/pdf", classroomId, subjectId, category = "resource", academicYear, semester } = req.body;
 
     if (!filename || typeof filename !== "string") {
       return res.status(400).json({ success: false, message: "Filename is required." });
@@ -2358,6 +2454,19 @@ app.post("/api/storage/presigned-upload", requireAuth, async (req, res) => {
     const ext = path.extname(filename).toLowerCase();
     if (![".pdf", ".docx", ".pptx"].includes(ext)) {
       return res.status(400).json({ success: false, message: "Only PDF, DOCX, and PPTX files are permitted." });
+    }
+
+    const parsedSubjectId = (subjectId && subjectId !== "auto" && !isNaN(Number(subjectId))) ? Number(subjectId) : null;
+    if (!classroomId && parsedSubjectId) {
+      try {
+        const csRes = await pool.query(
+          "SELECT classroom_id FROM classroom_subjects WHERE subject_id = $1 AND is_archived = FALSE LIMIT 1",
+          [parsedSubjectId]
+        );
+        if (csRes.rows.length > 0) {
+          classroomId = csRes.rows[0].classroom_id;
+        }
+      } catch (_) {}
     }
 
     if (classroomId) {
@@ -2384,8 +2493,11 @@ app.post("/api/storage/presigned-upload", requireAuth, async (req, res) => {
     const uniqueFilename = `${Date.now()}_${sanitizedBase}`;
     const storagePath = `documents/${req.user.id}/${uniqueFilename}`;
 
+    // CRITICAL: Generate presigned upload URL BEFORE creating the database record so
+    // storage outages never leave orphaned 0-byte 'pending' rows in pdfs!
+    const presigned = await cloudStorage.getPresignedUploadUrl(storagePath, contentType, 15);
+
     const accessScope = classroomId ? "classroom" : "private";
-    const parsedSubjectId = (subjectId && subjectId !== "auto" && !isNaN(Number(subjectId))) ? Number(subjectId) : null;
     const classificationSource = parsedSubjectId ? "manual" : "unclassified";
 
     const insertRes = await pool.query(
@@ -2405,7 +2517,7 @@ app.post("/api/storage/presigned-upload", requireAuth, async (req, res) => {
         category,
         academicYear || null,
         semester || null,
-        cloudStorage.getStorageProviderName(),
+        presigned.storageProvider || cloudStorage.getStorageProviderName(),
         storagePath,
         contentType,
         accessScope,
@@ -2415,7 +2527,6 @@ app.post("/api/storage/presigned-upload", requireAuth, async (req, res) => {
     );
 
     const pdfRecord = insertRes.rows[0];
-    const presigned = await cloudStorage.getPresignedUploadUrl(storagePath, contentType, 15);
 
     return res.status(200).json({
       success: true,
@@ -2428,7 +2539,43 @@ app.post("/api/storage/presigned-upload", requireAuth, async (req, res) => {
     });
   } catch (error) {
     console.error("Presigned upload generation error:", error);
-    return res.status(500).json({ success: false, message: "Unable to generate upload URL." });
+    return sendStorageOrServerError(res, error, "Unable to generate upload URL");
+  }
+});
+
+// 1b. Clean up aborted direct upload (prevents orphaned 0-byte pending records)
+app.post("/api/storage/abort-upload", requireAuth, async (req, res) => {
+  try {
+    const { pdfId } = req.body || {};
+    if (!pdfId) {
+      return res.status(400).json({ success: false, message: "pdfId is required." });
+    }
+
+    const check = await pool.query(
+      "SELECT id, user_id, file_url, file_size, storage_path FROM pdfs WHERE id = $1 LIMIT 1",
+      [pdfId]
+    );
+    if (check.rows.length === 0) {
+      return res.status(200).json({ success: true, cleaned: false });
+    }
+
+    const row = check.rows[0];
+    if (String(row.user_id) !== String(req.user.id) && req.user.role !== "admin") {
+      return res.status(403).json({ success: false, message: "Unauthorized." });
+    }
+
+    if (row.file_url === "pending" && Number(row.file_size || 0) === 0) {
+      await pool.query("DELETE FROM pdfs WHERE id = $1", [pdfId]);
+      if (row.storage_path) {
+        try { await cloudStorage.deleteFile(row.storage_path); } catch (_) {}
+      }
+      return res.status(200).json({ success: true, cleaned: true });
+    }
+
+    return res.status(200).json({ success: true, cleaned: false });
+  } catch (err) {
+    console.error("Abort upload cleanup error:", err);
+    return res.status(500).json({ success: false, message: "Unable to clean up aborted upload." });
   }
 });
 
@@ -2487,7 +2634,14 @@ app.post("/api/storage/finalize-upload", requireAuth, async (req, res) => {
 
     const effectivePath = storagePath || pdf.storage_path;
     const head = await cloudStorage.headObject(effectivePath);
-    if (!head.exists) {
+    if (head && head.unreachable) {
+      return res.status(503).json({
+        success: false,
+        code: "STORAGE_UNAVAILABLE",
+        message: "Cloud document storage is currently unreachable or paused. Unable to verify uploaded file."
+      });
+    }
+    if (!head || !head.exists) {
       return res.status(400).json({ success: false, message: "Uploaded object not found in cloud storage." });
     }
 
@@ -3521,16 +3675,40 @@ app.post(
 
       let pages = [];
       try {
-        const { filePath, isTemp } = await getDocumentLocalPath(document);
-        try {
-          pages = await extractDocumentPages(filePath, document.original_filename || document.filename);
-        } finally {
-          if (isTemp && fs.existsSync(filePath)) {
-            try { fs.unlinkSync(filePath); } catch (_) {}
+        const chunksRes = await pool.query(
+          "SELECT page_start, content, metadata FROM pdf_chunks WHERE pdf_id = $1 ORDER BY chunk_index ASC",
+          [document.id]
+        );
+        if (chunksRes.rows && chunksRes.rows.length > 0) {
+          const pageMap = new Map();
+          for (const row of chunksRes.rows) {
+            const pageNum = row.metadata?.pageNumber || row.page_start || 1;
+            if (!pageMap.has(pageNum)) pageMap.set(pageNum, []);
+            if (row.content && row.content.trim()) {
+              pageMap.get(pageNum).push(row.content.trim());
+            }
+          }
+          for (const [pageNumber, parts] of pageMap.entries()) {
+            pages.push({ pageNumber, text: parts.join("\n\n") });
           }
         }
-      } catch (err) {
-        console.warn("Could not retrieve document for AI processing:", err.message);
+      } catch (chunkErr) {
+        console.warn("Could not load indexed chunks for AI:", chunkErr.message);
+      }
+
+      if (!pages || pages.length === 0) {
+        try {
+          const { filePath, isTemp } = await getDocumentLocalPath(document);
+          try {
+            pages = await extractDocumentPages(filePath, document.original_filename || document.filename);
+          } finally {
+            if (isTemp && fs.existsSync(filePath)) {
+              try { fs.unlinkSync(filePath); } catch (_) {}
+            }
+          }
+        } catch (err) {
+          console.warn("Could not retrieve document for AI processing:", err.message);
+        }
       }
 
       if (!pages || pages.length === 0) {
@@ -4571,13 +4749,22 @@ app.get("/api/subjects/:id", requireAuth, async (req, res) => {
         p.academic_year,
         p.semester,
         p.classroom_id,
+        c.name as classroom_name,
         p.subject_id,
+        p.predicted_subject_id,
+        ps.name as predicted_subject_name,
+        p.prediction_confidence,
+        p.classification_status,
+        p.classification_source,
+        p.manually_selected_subject_id,
         p.access_scope,
         p.created_at,
         u.name as uploader_name,
         u.role as uploader_role
       FROM pdfs p
       JOIN users u ON p.user_id = u.id
+      LEFT JOIN classrooms c ON p.classroom_id = c.id
+      LEFT JOIN subjects ps ON p.predicted_subject_id = ps.id
       WHERE p.subject_id = $1
         AND p.is_archived = FALSE
         AND (
@@ -4612,13 +4799,23 @@ app.get("/api/subjects/:id", requireAuth, async (req, res) => {
         originalFilename: doc.original_filename,
         fileUrl: doc.file_url,
         fileSize: doc.file_size,
+        incompleteUpload: Boolean(doc.file_url === "pending" && Number(doc.file_size || 0) === 0),
         fileType: getFileType(doc.original_filename || doc.filename),
         pageCount: doc.page_count,
         processingStatus: doc.processing_status,
         category: doc.category,
         academicYear: doc.academic_year,
         semester: doc.semester,
-        classroomId: doc.classroom_id,
+        classroomId: doc.classroom_id ? Number(doc.classroom_id) : null,
+        classroomName: doc.classroom_name || subject.classroom_name || null,
+        subjectId: doc.subject_id ? Number(doc.subject_id) : Number(subject.id),
+        subjectName: subject.name,
+        predictedSubjectId: doc.predicted_subject_id ? Number(doc.predicted_subject_id) : null,
+        predictedSubjectName: doc.predicted_subject_name || null,
+        predictionConfidence: doc.prediction_confidence !== null && doc.prediction_confidence !== undefined ? Number(doc.prediction_confidence) : null,
+        classificationStatus: doc.classification_status || "unclassified",
+        classificationSource: doc.classification_source || null,
+        manuallySelectedSubjectId: doc.manually_selected_subject_id ? Number(doc.manually_selected_subject_id) : null,
         accessScope: doc.access_scope,
         uploadedBy: {
           name: doc.uploader_name,

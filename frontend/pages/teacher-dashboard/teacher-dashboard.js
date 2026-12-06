@@ -903,6 +903,8 @@ if (uploadResourceForm) {
     try {
       let uploadedSuccessfully = false;
       let uploadedDocName = file.name;
+      let shouldTryMultipartFallback = true;
+      let createdPendingPdfId = null;
 
       // 1. Attempt Direct-to-Cloud Upload (bypasses Vercel 4.5MB serverless payload limit)
       try {
@@ -920,9 +922,16 @@ if (uploadResourceForm) {
           })
         });
 
+        if (presignedRes.status === 401) {
+          alert("Your session has expired. Please log in again.");
+          window.location.href = "../login/index.html";
+          return;
+        }
+
         if (presignedRes.ok) {
           const presignedData = await presignedRes.json();
           if (presignedData.success && presignedData.uploadUrl) {
+            createdPendingPdfId = presignedData.pdfId;
             const uploadTargetUrl = presignedData.uploadUrl.startsWith("http")
               ? presignedData.uploadUrl
               : `${API_BASE_URL}${presignedData.uploadUrl}`;
@@ -967,24 +976,36 @@ if (uploadResourceForm) {
             }
 
             uploadedDocName = finalizeData.pdf?.originalFilename || file.name;
+            createdPendingPdfId = null;
             uploadedSuccessfully = true;
+            shouldTryMultipartFallback = false;
           }
-        } else if (presignedRes.status === 401 || presignedRes.status === 403) {
+        } else {
           const errData = await presignedRes.json().catch(() => ({}));
-          alert(errData.message || "You are not authorized to upload to this classroom.");
-          return;
+          if (presignedRes.status === 403 || presignedRes.status === 400 || presignedRes.status === 503 || errData.code === "STORAGE_UNAVAILABLE") {
+            shouldTryMultipartFallback = false;
+            alert(errData.message || "Unable to upload document to cloud storage.");
+            return;
+          }
         }
       } catch (directErr) {
+        if (createdPendingPdfId) {
+          await fetch(`${API_BASE_URL}/api/storage/abort-upload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify({ pdfId: createdPendingPdfId })
+          }).catch(() => {});
+        }
         console.warn("Direct upload fallback triggered:", directErr.message);
-        if (file.size > 4 * 1024 * 1024) {
-          // File is larger than 4MB, direct upload is required because serverless has 4.5MB limit
+        if (!shouldTryMultipartFallback || file.size > 4 * 1024 * 1024) {
           alert(directErr.message || "File upload failed. Please verify your connection and try again.");
           return;
         }
       }
 
       // 2. Standard multipart upload fallback (for small files if direct upload was skipped)
-      if (!uploadedSuccessfully) {
+      if (!uploadedSuccessfully && shouldTryMultipartFallback) {
         const formData = new FormData();
         formData.append("pdf", file);
         if (classroomId) formData.append("classroomId", classroomId);
@@ -1002,6 +1023,12 @@ if (uploadResourceForm) {
           credentials: "include",
           body: formData
         });
+
+        if (res.status === 401) {
+          alert("Your session has expired. Please log in again.");
+          window.location.href = "../login/index.html";
+          return;
+        }
 
         let data;
         const resContentType = res.headers.get("content-type");
@@ -1223,6 +1250,22 @@ uploadResourceButtons.forEach((btn) => {
     openModal("modal-upload-resource");
   });
 });
+
+const quickAddSubjectBtn = document.getElementById("btn-add-subject");
+if (quickAddSubjectBtn) {
+  quickAddSubjectBtn.addEventListener("click", () => {
+    if (teacherClassrooms.length === 0) {
+      showToast("Please create a classroom first before adding subjects.");
+      openModal("modal-create-classroom");
+      return;
+    }
+    const sel = document.getElementById("select-subject-classroom");
+    if (sel && !sel.value && sel.options.length > 0) {
+      sel.value = sel.options[0].value;
+    }
+    openModal("modal-add-subject");
+  });
+}
 
 function handleViewRouting() {
   const urlParams = new URLSearchParams(window.location.search);

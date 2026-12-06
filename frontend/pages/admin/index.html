@@ -1189,7 +1189,7 @@
 
     function handleHashRouting() {
       const hash = (window.location.hash || "").replace("#", "");
-      if (["overview", "users", "academic", "ai", "cache", "ml", "logs"].includes(hash)) {
+      if (["overview", "users", "academic", "ai", "cache", "ml", "listen", "logs"].includes(hash)) {
         switchTab(hash);
       } else {
         switchTab("overview");

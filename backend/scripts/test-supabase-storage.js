@@ -513,8 +513,13 @@ async function runTests() {
     console.log(`    Executing live connection check...`);
     try {
       supabaseStorage.initialize();
-      await supabaseStorage.ensureBucket();
-      console.log(`    [LIVE PASS] Live bucket connection verified successfully!`);
+      const probeHead = await supabaseStorage.headObject("__health_probe__");
+      if (probeHead.unreachable) {
+        console.warn(`    [LIVE WARN] Live storage unreachable (${probeHead.code}): ${probeHead.error}`);
+      } else {
+        await supabaseStorage.ensureBucket();
+        console.log(`    [LIVE PASS] Live bucket connection verified successfully!`);
+      }
     } catch (liveErr) {
       console.warn(`    [LIVE WARN] Live connection attempt returned: ${liveErr.message}`);
     }

@@ -68,6 +68,46 @@ class SupabaseStorageService {
     return headers;
   }
 
+  /**
+   * Classifies network, DNS, timeout, or 5xx errors from Supabase Storage without leaking secrets.
+   */
+  classifyFetchError(err, action = "request") {
+    const causeCode = err?.cause?.code || err?.code || "";
+    const msg = String(err?.message || "");
+    const isNetworkOrDns =
+      ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(causeCode) ||
+      err?.name === "TimeoutError" ||
+      err?.name === "AbortError" ||
+      msg.toLowerCase().includes("fetch failed");
+
+    let host = "supabase";
+    try {
+      if (this.supabaseUrl) host = new URL(this.supabaseUrl).hostname;
+    } catch (_) {}
+
+    if (isNetworkOrDns) {
+      const safeErr = new Error(
+        `Cloud document storage (${host}) is temporarily unreachable or paused. Please retry shortly or verify that the Supabase storage project is active.`
+      );
+      safeErr.code = "STORAGE_UNAVAILABLE";
+      safeErr.statusCode = 503;
+      safeErr.causeCode = causeCode || err?.name || "NETWORK_ERROR";
+      console.error(`[SupabaseStorage] ${action} connectivity failure (host=${host}, code=${safeErr.causeCode}): ${msg}`);
+      return safeErr;
+    }
+
+    return err;
+  }
+
+  async fetchWithTimeout(url, options = {}, timeoutMs = 15000, action = "request") {
+    try {
+      const signal = options.signal || (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined);
+      return await fetch(url, { ...options, signal });
+    } catch (err) {
+      throw this.classifyFetchError(err, action);
+    }
+  }
+
   cleanPath(storagePath) {
     return String(storagePath || "")
       .replace(/\\/g, "/")
@@ -129,15 +169,20 @@ class SupabaseStorageService {
     const cleanDest = this.cleanPath(storagePath);
     const endpoint = `${this.supabaseUrl}/storage/v1/object/upload/sign/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
 
-    const res = await fetch(endpoint, {
+    const res = await this.fetchWithTimeout(endpoint, {
       method: "POST",
       headers: this.getHeaders("application/json"),
       body: JSON.stringify({})
-    });
+    }, 15000, "createSignedUploadUrl");
 
     if (!res.ok) {
       const errBody = await res.text();
-      throw new Error(`Supabase createSignedUploadUrl failed (${res.status}): ${errBody.slice(0, 200)}`);
+      const err = new Error(`Supabase createSignedUploadUrl failed (${res.status}): ${errBody.slice(0, 200)}`);
+      if (res.status >= 500 || res.status === 404) {
+        err.code = res.status >= 500 ? "STORAGE_UNAVAILABLE" : "STORAGE_BUCKET_NOT_FOUND";
+        err.statusCode = res.status >= 500 ? 503 : 500;
+      }
+      throw err;
     }
 
     const data = await res.json();
@@ -168,15 +213,20 @@ class SupabaseStorageService {
     const cleanDest = this.cleanPath(storagePath);
     const endpoint = `${this.supabaseUrl}/storage/v1/object/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
 
-    const res = await fetch(endpoint, {
+    const res = await this.fetchWithTimeout(endpoint, {
       method: "POST",
       headers: this.getHeaders(contentType, { "x-upsert": "true" }),
       body: buffer
-    });
+    }, 45000, "saveBuffer");
 
     if (!res.ok) {
       const errBody = await res.text();
-      throw new Error(`Supabase saveBuffer failed (${res.status}): ${errBody.slice(0, 200)}`);
+      const err = new Error(`Supabase saveBuffer failed (${res.status}): ${errBody.slice(0, 200)}`);
+      if (res.status >= 500) {
+        err.code = "STORAGE_UNAVAILABLE";
+        err.statusCode = 503;
+      }
+      throw err;
     }
 
     const hash = crypto.createHash("md5").update(buffer).digest("hex");
@@ -201,15 +251,20 @@ class SupabaseStorageService {
     const cleanDest = this.cleanPath(storagePath);
     const endpoint = `${this.supabaseUrl}/storage/v1/object/sign/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
 
-    const res = await fetch(endpoint, {
+    const res = await this.fetchWithTimeout(endpoint, {
       method: "POST",
       headers: this.getHeaders("application/json"),
       body: JSON.stringify({ expiresIn: expiresInMinutes * 60 })
-    });
+    }, 15000, "createSignedUrl");
 
     if (!res.ok) {
       const errBody = await res.text();
-      throw new Error(`Supabase createSignedUrl failed (${res.status}): ${errBody.slice(0, 200)}`);
+      const err = new Error(`Supabase createSignedUrl failed (${res.status}): ${errBody.slice(0, 200)}`);
+      if (res.status >= 500) {
+        err.code = "STORAGE_UNAVAILABLE";
+        err.statusCode = 503;
+      }
+      throw err;
     }
 
     const data = await res.json();
@@ -246,21 +301,8 @@ class SupabaseStorageService {
    * Checks whether an object exists in Supabase Storage.
    */
   async fileExists(storagePath) {
-    this.initialize();
-    if (!this.isConfigured) return false;
-
-    const cleanDest = this.cleanPath(storagePath);
-    const endpoint = `${this.supabaseUrl}/storage/v1/object/authenticated/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
-
-    try {
-      const res = await fetch(endpoint, {
-        method: "HEAD",
-        headers: this.getHeaders(null)
-      });
-      return res.ok;
-    } catch (_) {
-      return false;
-    }
+    const head = await this.headObject(storagePath);
+    return Boolean(head.exists);
   }
 
   /**
@@ -274,13 +316,24 @@ class SupabaseStorageService {
     const endpoint = `${this.supabaseUrl}/storage/v1/object/authenticated/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
 
     try {
-      const res = await fetch(endpoint, {
+      const res = await this.fetchWithTimeout(endpoint, {
         method: "HEAD",
         headers: this.getHeaders(null)
-      });
+      }, 12000, "headObject");
+
+      if (res.status === 404 || res.status === 400) {
+        return { exists: false, size: 0 };
+      }
 
       if (!res.ok) {
-        return { exists: false, size: 0 };
+        const isUnavailable = res.status >= 500 || res.status === 540;
+        return {
+          exists: false,
+          size: 0,
+          unreachable: isUnavailable,
+          code: isUnavailable ? "STORAGE_UNAVAILABLE" : `HTTP_${res.status}`,
+          error: `Supabase returned HTTP ${res.status}`
+        };
       }
 
       const size = Number(res.headers.get("content-length")) || 0;
@@ -294,7 +347,13 @@ class SupabaseStorageService {
         lastModified
       };
     } catch (err) {
-      return { exists: false, size: 0 };
+      return {
+        exists: false,
+        size: 0,
+        unreachable: err.code === "STORAGE_UNAVAILABLE" || true,
+        code: err.code || "STORAGE_UNAVAILABLE",
+        error: err.message
+      };
     }
   }
 
@@ -313,16 +372,19 @@ class SupabaseStorageService {
 
     const endpoint = `${this.supabaseUrl}/storage/v1/object/authenticated/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
 
-    fetch(endpoint, {
+    this.fetchWithTimeout(endpoint, {
       method: "GET",
       headers: this.getHeaders(null)
-    })
+    }, 30000, "getFileStream")
       .then(async (response) => {
         if (!response.ok) {
-          throw new Error(`Supabase getFileStream failed with status ${response.status}`);
+          const err = new Error(`Supabase getFileStream failed with status ${response.status}`);
+          if (response.status >= 500) err.code = "STORAGE_UNAVAILABLE";
+          throw err;
         }
         const { Readable } = require("stream");
         const nodeStream = Readable.fromWeb(response.body);
+        nodeStream.on("error", (streamErr) => passThrough.destroy(streamErr));
         nodeStream.pipe(passThrough);
       })
       .catch((err) => {
@@ -347,14 +409,19 @@ class SupabaseStorageService {
 
     const endpoint = `${this.supabaseUrl}/storage/v1/object/authenticated/${encodeURIComponent(this.bucketName)}/${cleanDest}`;
 
-    const res = await fetch(endpoint, {
+    const res = await this.fetchWithTimeout(endpoint, {
       method: "GET",
       headers: this.getHeaders(null)
-    });
+    }, 30000, "downloadToTemp");
 
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`Supabase downloadToTemp failed (${res.status}): ${err.slice(0, 200)}`);
+      const errBody = await res.text();
+      const err = new Error(`Supabase downloadToTemp failed (${res.status}): ${errBody.slice(0, 200)}`);
+      if (res.status >= 500) {
+        err.code = "STORAGE_UNAVAILABLE";
+        err.statusCode = 503;
+      }
+      throw err;
     }
 
     const fileStream = fs.createWriteStream(tempFile);
