@@ -139,9 +139,11 @@
             Loading document...
           </div>
 
-          <div class="pdf-page-wrapper" id="pdf-page-wrapper">
-            <canvas id="pdf-canvas"></canvas>
-            <div id="pdf-text-layer" class="textLayer"></div>
+          <div id="pdf-pages-list" class="pdf-pages-list">
+            <div class="pdf-page-wrapper" id="pdf-page-wrapper" data-page-number="1">
+              <canvas id="pdf-canvas"></canvas>
+              <div id="pdf-text-layer" class="textLayer" data-page-number="1"></div>
+            </div>
           </div>
 
           <pre id="document-text" class="document-text" hidden></pre>

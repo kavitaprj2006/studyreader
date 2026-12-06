@@ -25,6 +25,7 @@ const pdfTitle = document.getElementById("pdf-title");
 const pdfStatus = document.getElementById("pdf-status");
 const canvas = document.getElementById("pdf-canvas");
 const canvasContainer = document.getElementById("pdf-canvas-container");
+const pdfPagesList = document.getElementById("pdf-pages-list");
 const pageWrapper = document.getElementById("pdf-page-wrapper");
 const textLayerDiv = document.getElementById("pdf-text-layer");
 const viewerToolbar = document.getElementById("pdf-viewer-toolbar");
@@ -472,6 +473,16 @@ let currentPage = 1;
 let totalPages = 0;
 let zoom = 1.0;
 let currentRenderTask = null;
+let pageSlots = [];
+let pageObserver = null;
+let renderEpoch = 0;
+let programmaticScrollUntil = 0;
+let lastUserScrollAt = 0;
+let scrollRafPending = false;
+let fallbackScrollEndTimer = null;
+
+window.getLastPdfUserScrollTime = () => lastUserScrollAt;
+window.ensurePdfPageRendered = (pageNumber) => renderPage(pageNumber);
 
 let selectedDocumentData = null;
 let currentDocumentType = null;
@@ -489,6 +500,7 @@ let cachedLibraryPdfs = [];
 
 document.addEventListener("DOMContentLoaded", () => {
   connectViewerControls();
+  connectCanvasScrollSync();
   connectStudyTools();
   connectTextSelection();
   connectChatComposer();
@@ -591,6 +603,10 @@ function showEmptySelectionState() {
   }
   if (pageWrapper) {
     pageWrapper.style.display = "none";
+  }
+  resetPdfPageSlots();
+  if (pdfPagesList) {
+    pdfPagesList.style.display = "none";
   }
   if (documentText) {
     documentText.hidden = true;
@@ -885,19 +901,54 @@ async function loadPDFDocument(fileUrl) {
     currentPage = 1;
     currentPageInput.value = currentPage;
 
+    const firstPage = await pdfDocument.getPage(1);
+    const firstBaseViewport = firstPage.getViewport({ scale: 1.0 });
+    const containerAvailWidth = canvasContainer ? Math.max(240, canvasContainer.clientWidth - 48) : 0;
+    if (containerAvailWidth > 0 && firstBaseViewport.width > containerAvailWidth) {
+      zoom = Math.max(0.55, Math.min(1.0, containerAvailWidth / firstBaseViewport.width));
+    } else {
+      zoom = 1.0;
+    }
+    if (zoomLevel) {
+      zoomLevel.textContent = `${Math.round(zoom * 100)}%`;
+    }
+
     if (viewerToolbar) {
       viewerToolbar.hidden = false;
       viewerToolbar.style.display = "flex";
+    }
+    if (canvasContainer) {
+      canvasContainer.classList.remove("text-document-mode");
+      canvasContainer.setAttribute("tabindex", "0");
+    }
+    if (documentText) {
+      documentText.hidden = true;
+      documentText.style.display = "none";
+    }
+    if (pdfPagesList) {
+      pdfPagesList.hidden = false;
+      pdfPagesList.style.display = "flex";
     }
     canvas.hidden = false;
     canvas.style.display = "block";
     if (pageWrapper) pageWrapper.style.display = "block";
 
+    await buildPdfPageSlots(firstBaseViewport);
+    if (canvasContainer) {
+      programmaticScrollUntil = Date.now() + 300;
+      canvasContainer.scrollTop = 0;
+    }
+
     pdfStatus.textContent = `${totalPages} page${totalPages === 1 ? "" : "s"}`;
     loadingMessage.hidden = true;
 
     updateNavigation();
-    await renderPage(currentPage);
+    await renderPage(1);
+    if (totalPages > 1) {
+      renderPage(2).catch(() => {});
+    }
+    setupPageIntersectionObserver();
+    hydrateRemainingPageSizes();
     return true;
 
   } catch (error) {
@@ -919,82 +970,344 @@ async function loadPDFDocument(fileUrl) {
 }
 
 /* ============================================================
-   RENDER PAGE WITH CONCURRENT CANCELLATION & TEXT LAYER
+   MULTI-PAGE SLOT LAYOUT, LAZY RENDER & SCROLL SYNCHRONIZATION
    ============================================================ */
+
+function resetPdfPageSlots() {
+  renderEpoch += 1;
+  if (pageObserver) {
+    pageObserver.disconnect();
+    pageObserver = null;
+  }
+  if (currentRenderTask) {
+    try { currentRenderTask.cancel(); } catch (_) {}
+    currentRenderTask = null;
+  }
+  pageSlots.forEach((slot) => {
+    if (slot.renderTask) {
+      try { slot.renderTask.cancel(); } catch (_) {}
+      slot.renderTask = null;
+    }
+  });
+  pageSlots = [];
+
+  if (pdfPagesList && pageWrapper) {
+    Array.from(pdfPagesList.children).forEach((child) => {
+      if (child !== pageWrapper) {
+        child.remove();
+      }
+    });
+  }
+  if (textLayerDiv) {
+    textLayerDiv.innerHTML = "";
+  }
+}
+
+function applySlotDimensions(slot) {
+  const width = Math.max(1, slot.baseWidth * zoom);
+  const height = Math.max(1, slot.baseHeight * zoom);
+  slot.wrapper.style.width = `${width}px`;
+  slot.wrapper.style.height = `${height}px`;
+  if (slot.textLayer) {
+    slot.textLayer.style.width = `${width}px`;
+    slot.textLayer.style.height = `${height}px`;
+  }
+}
+
+async function buildPdfPageSlots(firstBaseViewport) {
+  resetPdfPageSlots();
+  if (!pdfPagesList || !pageWrapper || !pdfDocument) return;
+
+  const baseW = firstBaseViewport.width;
+  const baseH = firstBaseViewport.height;
+
+  for (let pageNum = 1; pageNum <= totalPages; pageNum += 1) {
+    let wrapper;
+    let pageCanvas;
+    let pageTextLayer;
+
+    if (pageNum === 1) {
+      wrapper = pageWrapper;
+      wrapper.setAttribute("data-page-number", "1");
+      wrapper.style.display = "block";
+      pageCanvas = canvas;
+      pageCanvas.hidden = false;
+      pageCanvas.style.display = "block";
+      pageTextLayer = textLayerDiv;
+      if (pageTextLayer) pageTextLayer.setAttribute("data-page-number", "1");
+    } else {
+      wrapper = document.createElement("div");
+      wrapper.className = "pdf-page-wrapper";
+      wrapper.setAttribute("data-page-number", String(pageNum));
+
+      pageCanvas = document.createElement("canvas");
+      pageCanvas.className = "pdf-page-canvas";
+
+      pageTextLayer = document.createElement("div");
+      pageTextLayer.className = "textLayer";
+      pageTextLayer.setAttribute("data-page-number", String(pageNum));
+
+      wrapper.appendChild(pageCanvas);
+      wrapper.appendChild(pageTextLayer);
+      pdfPagesList.appendChild(wrapper);
+    }
+
+    const slot = {
+      pageNumber: pageNum,
+      wrapper,
+      canvas: pageCanvas,
+      textLayer: pageTextLayer,
+      baseWidth: baseW,
+      baseHeight: baseH,
+      renderedZoom: null,
+      renderTask: null,
+      renderPromise: null
+    };
+    applySlotDimensions(slot);
+    pageSlots.push(slot);
+  }
+}
+
+async function hydrateRemainingPageSizes() {
+  const epoch = renderEpoch;
+  if (!pdfDocument || totalPages <= 1) return;
+
+  for (let i = 1; i < pageSlots.length; i += 1) {
+    if (epoch !== renderEpoch || !pdfDocument) return;
+    const slot = pageSlots[i];
+    if (!slot || slot.renderedZoom !== null) continue;
+    try {
+      const page = await pdfDocument.getPage(slot.pageNumber);
+      if (epoch !== renderEpoch) return;
+      const vp = page.getViewport({ scale: 1.0 });
+      if (Math.abs(vp.width - slot.baseWidth) > 0.5 || Math.abs(vp.height - slot.baseHeight) > 0.5) {
+        slot.baseWidth = vp.width;
+        slot.baseHeight = vp.height;
+        applySlotDimensions(slot);
+      }
+    } catch (_) {}
+  }
+}
+
+function setupPageIntersectionObserver() {
+  if (pageObserver) {
+    pageObserver.disconnect();
+    pageObserver = null;
+  }
+  if (!canvasContainer || typeof IntersectionObserver === "undefined") return;
+
+  pageObserver = new IntersectionObserver(
+    (entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        const pageNum = parseInt(entry.target.getAttribute("data-page-number"), 10);
+        if (!isNaN(pageNum)) {
+          renderPage(pageNum);
+        }
+      });
+    },
+    {
+      root: canvasContainer,
+      rootMargin: "700px 0px",
+      threshold: 0.01
+    }
+  );
+
+  pageSlots.forEach((slot) => {
+    pageObserver.observe(slot.wrapper);
+  });
+}
+
+function renderVisiblePages() {
+  if (!canvasContainer || pageSlots.length === 0) return;
+  const viewTop = canvasContainer.scrollTop - 400;
+  const viewBottom = canvasContainer.scrollTop + canvasContainer.clientHeight + 400;
+
+  pageSlots.forEach((slot) => {
+    const top = slot.wrapper.offsetTop;
+    const bottom = top + slot.wrapper.offsetHeight;
+    if (bottom >= viewTop && top <= viewBottom) {
+      renderPage(slot.pageNumber);
+    }
+  });
+}
 
 async function renderPage(pageNumber) {
   if (!pdfDocument) return;
+  const slot = pageSlots[pageNumber - 1];
+  if (!slot) return;
 
-  // Cancel any ongoing render task before starting a new one
-  if (currentRenderTask) {
-    try {
-      currentRenderTask.cancel();
-    } catch (_) {}
-    currentRenderTask = null;
+  if (slot.renderedZoom === zoom) return;
+  if (slot.renderPromise && slot.renderingZoom === zoom) {
+    return slot.renderPromise;
   }
 
-  try {
-    loadingMessage.hidden = false;
-    loadingMessage.textContent = "Rendering page...";
+  if (slot.renderTask) {
+    try { slot.renderTask.cancel(); } catch (_) {}
+    slot.renderTask = null;
+  }
 
-    const page = await pdfDocument.getPage(pageNumber);
-    const viewport = page.getViewport({ scale: zoom });
+  const epoch = renderEpoch;
+  const targetZoom = zoom;
+  slot.renderingZoom = targetZoom;
 
-    const context = canvas.getContext("2d");
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
-    canvas.style.width = `${viewport.width}px`;
-    canvas.style.height = `${viewport.height}px`;
+  const taskPromise = (async () => {
+    try {
+      const page = await pdfDocument.getPage(pageNumber);
+      if (epoch !== renderEpoch) return;
 
-    // Size outer wrapper to match viewport
-    if (pageWrapper) {
-      pageWrapper.style.width = `${viewport.width}px`;
-      pageWrapper.style.height = `${viewport.height}px`;
-    }
+      const baseVp = page.getViewport({ scale: 1.0 });
+      slot.baseWidth = baseVp.width;
+      slot.baseHeight = baseVp.height;
+      applySlotDimensions(slot);
 
-    // Render Canvas
-    currentRenderTask = page.render({
-      canvasContext: context,
-      viewport: viewport
-    });
+      const viewport = page.getViewport({ scale: targetZoom });
+      const context = slot.canvas.getContext("2d");
+      slot.canvas.width = viewport.width;
+      slot.canvas.height = viewport.height;
+      slot.canvas.style.width = `${viewport.width}px`;
+      slot.canvas.style.height = `${viewport.height}px`;
 
-    await currentRenderTask.promise;
-    currentRenderTask = null;
-
-    // Render Text Layer for Native Text Selection
-    if (textLayerDiv && pdfjsLib.renderTextLayer) {
-      textLayerDiv.innerHTML = "";
-      textLayerDiv.style.setProperty("--scale-factor", String(viewport.scale));
-      textLayerDiv.style.width = `${viewport.width}px`;
-      textLayerDiv.style.height = `${viewport.height}px`;
-
-      const textContent = await page.getTextContent();
-      pdfjsLib.renderTextLayer({
-        textContentSource: textContent,
-        container: textLayerDiv,
-        viewport: viewport,
-        textDivs: []
+      const renderTask = page.render({
+        canvasContext: context,
+        viewport
       });
-    }
+      slot.renderTask = renderTask;
+      if (pageNumber === currentPage) {
+        currentRenderTask = renderTask;
+      }
 
-    loadingMessage.hidden = true;
-    currentPageInput.value = currentPage;
+      await renderTask.promise;
+      slot.renderTask = null;
+      if (currentRenderTask === renderTask) currentRenderTask = null;
+      if (epoch !== renderEpoch) return;
+
+      if (slot.textLayer && pdfjsLib.renderTextLayer) {
+        slot.textLayer.innerHTML = "";
+        slot.textLayer.style.setProperty("--scale-factor", String(viewport.scale));
+        slot.textLayer.style.width = `${viewport.width}px`;
+        slot.textLayer.style.height = `${viewport.height}px`;
+
+        const textContent = await page.getTextContent();
+        if (epoch !== renderEpoch) return;
+
+        const tlTask = pdfjsLib.renderTextLayer({
+          textContentSource: textContent,
+          container: slot.textLayer,
+          viewport,
+          textDivs: []
+        });
+        if (tlTask && tlTask.promise) {
+          await tlTask.promise;
+        }
+      }
+
+      if (epoch !== renderEpoch) return;
+      slot.renderedZoom = targetZoom;
+
+      if (pageNumber === 1) {
+        loadingMessage.hidden = true;
+      }
+    } catch (error) {
+      if (error && error.name === "RenderingCancelledException") {
+        return;
+      }
+      console.error(`Page ${pageNumber} render error:`, error);
+    } finally {
+      if (slot.renderPromise === taskPromise) {
+        slot.renderPromise = null;
+      }
+    }
+  })();
+
+  slot.renderPromise = taskPromise;
+  return taskPromise;
+}
+
+function updateActivePageFromScroll() {
+  if (!canvasContainer || !pdfDocument || pageSlots.length === 0) return;
+  if (Date.now() < programmaticScrollUntil) return;
+
+  const containerRect = canvasContainer.getBoundingClientRect();
+  const containerMidY = containerRect.top + containerRect.height * 0.42;
+
+  let bestPage = currentPage;
+  let bestScore = -1;
+
+  for (let i = 0; i < pageSlots.length; i += 1) {
+    const rect = pageSlots[i].wrapper.getBoundingClientRect();
+    if (rect.bottom < containerRect.top || rect.top > containerRect.bottom) {
+      continue;
+    }
+    const visibleTop = Math.max(rect.top, containerRect.top);
+    const visibleBottom = Math.min(rect.bottom, containerRect.bottom);
+    const visibleHeight = Math.max(0, visibleBottom - visibleTop);
+    // Boost the page currently crossing the upper-middle reading line
+    const containsFocalLine = rect.top <= containerMidY && rect.bottom >= containerMidY;
+    const score = visibleHeight + (containsFocalLine ? 10000 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestPage = pageSlots[i].pageNumber;
+    }
+  }
+
+  if (bestPage !== currentPage) {
+    currentPage = bestPage;
+    if (currentPageInput) currentPageInput.value = currentPage;
     updateNavigation();
     pdfStatus.textContent = `Page ${currentPage} of ${totalPages}`;
 
-    // Always synchronize StudyReader Listen Player with the active PDF page
-    if (window.StudyReaderListenPlayer && typeof window.StudyReaderListenPlayer.syncPage === "function") {
+    // Do not interrupt active Listen playback if the student scrolls ahead manually
+    const isActivelyPlaying =
+      window.StudyReaderListenPlayer &&
+      window.StudyReaderListenPlayer.isPlaying &&
+      !window.StudyReaderListenPlayer.isPaused;
+    if (!isActivelyPlaying && window.StudyReaderListenPlayer && typeof window.StudyReaderListenPlayer.syncPage === "function") {
       window.StudyReaderListenPlayer.syncPage(currentPage);
     }
-
-  } catch (error) {
-    // If render was cancelled due to zooming or fast page flips, do not treat as error
-    if (error && error.name === "RenderingCancelledException") {
-      return;
-    }
-    console.error("Page render error:", error);
-    loadingMessage.hidden = true;
   }
+}
+
+function connectCanvasScrollSync() {
+  if (!canvasContainer) return;
+
+  const markManualScroll = () => {
+    lastUserScrollAt = Date.now();
+  };
+  canvasContainer.addEventListener("wheel", markManualScroll, { passive: true });
+  canvasContainer.addEventListener("touchmove", markManualScroll, { passive: true });
+  canvasContainer.addEventListener("pointerdown", markManualScroll, { passive: true });
+
+  canvasContainer.addEventListener(
+    "scroll",
+    () => {
+      if (!scrollRafPending) {
+        scrollRafPending = true;
+        requestAnimationFrame(() => {
+          scrollRafPending = false;
+          updateActivePageFromScroll();
+        });
+      }
+
+      if (!("onscrollend" in window)) {
+        clearTimeout(fallbackScrollEndTimer);
+        fallbackScrollEndTimer = setTimeout(() => {
+          renderVisiblePages();
+          updateActivePageFromScroll();
+        }, 120);
+      }
+    },
+    { passive: true }
+  );
+
+  canvasContainer.addEventListener(
+    "scrollend",
+    () => {
+      renderVisiblePages();
+      updateActivePageFromScroll();
+    },
+    { passive: true }
+  );
 }
 
 /* ============================================================
@@ -1015,7 +1328,7 @@ function goToNextPage() {
   goToPage(currentPage + 1);
 }
 
-function goToPage(pageNumber) {
+function goToPage(pageNumber, { syncAudio = true, behavior = "smooth" } = {}) {
   if (!pdfDocument) return;
   const parsed = parseInt(pageNumber, 10);
   if (isNaN(parsed) || parsed < 1 || parsed > totalPages) {
@@ -1023,10 +1336,24 @@ function goToPage(pageNumber) {
     return;
   }
   currentPage = parsed;
+  currentPageInput.value = currentPage;
+  updateNavigation();
+  pdfStatus.textContent = `Page ${currentPage} of ${totalPages}`;
+
+  const slot = pageSlots[currentPage - 1];
+  if (slot && canvasContainer) {
+    programmaticScrollUntil = Date.now() + 750;
+    const containerPaddingTop = 24;
+    const targetTop = Math.max(0, slot.wrapper.offsetTop - containerPaddingTop);
+    canvasContainer.scrollTo({ top: targetTop, behavior });
+  }
+
   renderPage(currentPage);
+  if (currentPage + 1 <= totalPages) renderPage(currentPage + 1);
+  if (currentPage - 1 >= 1) renderPage(currentPage - 1);
 
   // Synchronize player with the user's selected page
-  if (window.StudyReaderListenPlayer && typeof window.StudyReaderListenPlayer.syncPage === "function") {
+  if (syncAudio && window.StudyReaderListenPlayer && typeof window.StudyReaderListenPlayer.syncPage === "function") {
     window.StudyReaderListenPlayer.syncPage(currentPage);
   }
 }
@@ -1038,9 +1365,47 @@ function updateNavigation() {
 }
 
 function updateZoom(newZoom) {
+  if (!pdfDocument || pageSlots.length === 0) return;
+
+  const targetPage = currentPage;
+  const activeSlot = pageSlots[targetPage - 1];
+  let offsetFraction = 0;
+  if (activeSlot && canvasContainer && activeSlot.wrapper.offsetHeight > 0) {
+    offsetFraction = Math.max(
+      0,
+      Math.min(0.95, (canvasContainer.scrollTop - activeSlot.wrapper.offsetTop) / activeSlot.wrapper.offsetHeight)
+    );
+  }
+
   zoom = Math.min(Math.max(newZoom, 0.5), 3.0);
   zoomLevel.textContent = `${Math.round(zoom * 100)}%`;
+
+  renderEpoch += 1;
+  pageSlots.forEach((slot) => {
+    if (slot.renderTask) {
+      try { slot.renderTask.cancel(); } catch (_) {}
+      slot.renderTask = null;
+    }
+    slot.renderedZoom = null;
+    slot.renderingZoom = null;
+    applySlotDimensions(slot);
+  });
+
+  // Preserve current reading page and proportional vertical offset across zoom changes
+  if (activeSlot && canvasContainer) {
+    programmaticScrollUntil = Date.now() + 500;
+    const containerPaddingTop = 24;
+    const baseTop = Math.max(0, activeSlot.wrapper.offsetTop - containerPaddingTop);
+    canvasContainer.scrollTop = baseTop + offsetFraction * activeSlot.wrapper.offsetHeight;
+  }
+
+  currentPage = targetPage;
+  currentPageInput.value = currentPage;
+  updateNavigation();
+  pdfStatus.textContent = `Page ${currentPage} of ${totalPages}`;
+
   renderPage(currentPage);
+  renderVisiblePages();
 }
 
 function zoomIn() {
@@ -1052,10 +1417,11 @@ function zoomOut() {
 }
 
 function fitWidth() {
-  if (!canvasContainer || !canvas) return;
+  if (!canvasContainer || !pdfDocument) return;
+  const activeSlot = pageSlots[currentPage - 1];
+  const naturalWidth = activeSlot?.baseWidth || (canvas && canvas.width ? canvas.width / zoom : 0);
   const availableWidth = canvasContainer.clientWidth - 48;
-  if (availableWidth > 300 && canvas.width) {
-    const naturalWidth = canvas.width / zoom;
+  if (availableWidth > 240 && naturalWidth > 0) {
     const targetZoom = availableWidth / naturalWidth;
     updateZoom(targetZoom);
   }
@@ -1150,11 +1516,13 @@ function handleTextSelectionChange() {
     return;
   }
 
-  // Ensure selection occurred within the textLayer or document text
+  // Ensure selection occurred within any rendered textLayer or document text
   if (!selection.rangeCount) return;
   const range = selection.getRangeAt(0);
   const container = range.commonAncestorContainer;
+  const containerEl = container.nodeType === 1 ? container : container.parentElement;
   const isInsideViewer =
+    Boolean(containerEl && containerEl.closest && containerEl.closest(".textLayer") && canvasContainer && canvasContainer.contains(containerEl)) ||
     (textLayerDiv && textLayerDiv.contains(container)) ||
     (documentText && documentText.contains(container));
 
@@ -1165,11 +1533,15 @@ function handleTextSelectionChange() {
 
   currentSelectionText = text;
   const rect = range.getBoundingClientRect();
+  const viewerArea = document.querySelector(".pdf-viewer-area");
+  const viewerRect = viewerArea ? viewerArea.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth };
 
   if (selectionPopup) {
     selectionPopup.style.display = "flex";
-    selectionPopup.style.left = `${Math.max(10, rect.left + rect.width / 2 - 100)}px`;
-    selectionPopup.style.top = `${Math.max(10, rect.top - 44)}px`;
+    const relLeft = rect.left - viewerRect.left + rect.width / 2 - 100;
+    const relTop = rect.top - viewerRect.top - 44;
+    selectionPopup.style.left = `${Math.max(10, Math.min(relLeft, Math.max(10, viewerRect.width - 220)))}px`;
+    selectionPopup.style.top = `${Math.max(10, relTop)}px`;
   }
 }
 
@@ -2073,6 +2445,8 @@ async function loadDocumentTextView() {
   viewerToolbar.hidden = true;
   canvas.hidden = true;
   if (pageWrapper) pageWrapper.style.display = "none";
+  resetPdfPageSlots();
+  if (pdfPagesList) pdfPagesList.style.display = "none";
   documentText.hidden = false;
   canvasContainer.classList.add("text-document-mode");
 
@@ -2304,6 +2678,8 @@ function showError(message, options = {}) {
   canvas.hidden = true;
   canvas.style.display = "none";
   if (pageWrapper) pageWrapper.style.display = "none";
+  resetPdfPageSlots();
+  if (pdfPagesList) pdfPagesList.style.display = "none";
   if (viewerToolbar) {
     viewerToolbar.hidden = true;
     viewerToolbar.style.display = "none";

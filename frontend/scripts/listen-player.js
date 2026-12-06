@@ -1435,6 +1435,12 @@
       this.elements.btnPlayToggle.textContent = "⏸";
 
       if (this.followAlong) {
+        if (typeof window.ensurePdfPageRendered === "function") {
+          try {
+            await window.ensurePdfPageRendered(block.pageNumber || 1);
+          } catch (_) {}
+        }
+        if (!this.isPlaying || this.isPaused) return;
         this.highlightCurrentSentence();
       }
 
@@ -1693,8 +1699,15 @@
       const rawSentence = (sentenceObj?.raw || sentenceObj?.spoken || "").trim();
       if (!rawSentence) return;
 
-      // 1. PDF Text Layer Contiguous Span Mapping
-      const textLayer = document.getElementById("pdf-text-layer");
+      // 1. PDF Text Layer Contiguous Span Mapping (supports multi-page wrappers)
+      const targetPageNum = block.pageNumber || 1;
+      const textLayer =
+        document.querySelector(`.pdf-page-wrapper[data-page-number="${targetPageNum}"] .textLayer`) ||
+        document.getElementById("pdf-text-layer");
+      const allowAutoScroll =
+        typeof window.getLastPdfUserScrollTime !== "function" ||
+        (Date.now() - window.getLastPdfUserScrollTime()) > 2500;
+
       if (textLayer) {
         const spans = Array.from(textLayer.querySelectorAll("span"));
         if (spans.length > 0) {
@@ -1713,7 +1726,7 @@
               if (spans[i]) spans[i].classList.add("listen-highlight-sentence");
             }
 
-            if (spans[startSpanIdx]) {
+            if (spans[startSpanIdx] && allowAutoScroll) {
               spans[startSpanIdx].scrollIntoView({ behavior: "smooth", block: "nearest" });
             }
           } else {
@@ -1730,7 +1743,7 @@
                 if (spans[i]) spans[i].classList.add("listen-highlight-sentence");
               }
 
-              if (spans[match.startSpanIdx]) {
+              if (spans[match.startSpanIdx] && allowAutoScroll) {
                 spans[match.startSpanIdx].scrollIntoView({ behavior: "smooth", block: "nearest" });
               }
             }
@@ -1873,22 +1886,30 @@
      * Binds Click-to-Listen on the reader text layer and text documents.
      */
     bindClickToListen() {
-      const textLayer = document.getElementById("pdf-text-layer");
-      if (textLayer) {
-        textLayer.addEventListener("click", (e) => {
-          const span = e.target.closest("span");
+      if (this._clickToListenBound) return;
+      const scrollHost = document.getElementById("pdf-canvas-container") || document.getElementById("pdf-text-layer");
+      if (scrollHost) {
+        this._clickToListenBound = true;
+        scrollHost.addEventListener("click", (e) => {
+          const span = e.target.closest(".textLayer span");
           if (!span) return;
           const clickedText = span.textContent.trim().toLowerCase();
           if (!clickedText) return;
 
-          // Find block & sentence matching clicked text
-          for (let b = 0; b < this.blocks.length; b++) {
-            const block = this.blocks[b];
-            for (let s = 0; s < (block.sentences?.length || 0); s++) {
-              const sent = block.sentences[s];
-              if (sent.raw.toLowerCase().includes(clickedText) || clickedText.includes(sent.raw.slice(0, 15).toLowerCase())) {
-                this.playSentence(b, s);
-                return;
+          const pageWrapperEl = span.closest(".pdf-page-wrapper");
+          const clickedPage = pageWrapperEl ? parseInt(pageWrapperEl.getAttribute("data-page-number"), 10) : null;
+
+          // First search blocks matching the clicked page
+          for (let pass = 0; pass < 2; pass++) {
+            for (let b = 0; b < this.blocks.length; b++) {
+              const block = this.blocks[b];
+              if (pass === 0 && clickedPage && block.pageNumber !== clickedPage) continue;
+              for (let s = 0; s < (block.sentences?.length || 0); s++) {
+                const sent = block.sentences[s];
+                if (sent.raw.toLowerCase().includes(clickedText) || clickedText.includes(sent.raw.slice(0, 15).toLowerCase())) {
+                  this.playSentence(b, s);
+                  return;
+                }
               }
             }
           }

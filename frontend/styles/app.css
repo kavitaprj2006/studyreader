@@ -1351,6 +1351,7 @@ a {
    ============================================================ */
 .pdf-study-layout {
   height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   background: #f1f5f9;
@@ -1358,14 +1359,16 @@ a {
 }
 
 .pdf-study-topbar {
-  height: 64px;
+  min-height: 64px;
+  height: auto;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 24px;
-  gap: 16px;
+  flex-wrap: wrap;
+  padding: 8px 24px;
+  gap: 12px 16px;
   flex-shrink: 0;
   z-index: 40;
 }
@@ -1382,7 +1385,8 @@ a {
   display: flex;
   align-items: center;
   gap: 14px;
-  flex: 1;
+  flex: 1 1 260px;
+  min-width: 0;
   max-width: 600px;
 }
 
@@ -1424,6 +1428,8 @@ a {
   flex: 1;
   display: flex;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   position: relative;
 }
 
@@ -1477,20 +1483,24 @@ a {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   position: relative;
   background: #cbd5e1;
-  overflow-x: hidden;
+  overflow: hidden;
 }
 
 .pdf-viewer-toolbar {
-  height: 50px;
+  min-height: 50px;
+  height: auto;
   background: #ffffff;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 20px;
-  gap: 16px;
+  flex-wrap: wrap;
+  padding: 6px 20px;
+  gap: 10px 16px;
+  flex-shrink: 0;
 }
 
 .viewer-navigation, .viewer-zoom {
@@ -1547,25 +1557,43 @@ a {
 
 .pdf-canvas-container {
   flex: 1;
-  overflow: auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: safe center;
   padding: 24px;
   position: relative;
+}
+
+.pdf-pages-list {
+  display: flex;
+  flex-direction: column;
+  align-items: safe center;
+  gap: 20px;
+  width: max-content;
+  min-width: 100%;
+  flex-shrink: 0;
 }
 
 /* Page Wrapper for Canvas & Text Selection Overlay */
 .pdf-page-wrapper {
   position: relative;
-  margin: 0 auto 24px;
+  flex-shrink: 0;
+  margin: 0 auto;
   box-shadow: 0 10px 35px rgba(15, 23, 42, 0.12);
   border-radius: 4px;
   background: #ffffff;
   overflow: hidden;
 }
 
-#pdf-canvas {
+#pdf-canvas,
+.pdf-page-canvas {
   display: block;
 }
 
@@ -1876,6 +1904,12 @@ a {
 /* ============================================================
    RIGHT AI STUDY TOOLS & ASSISTANT PANEL (RESIZABLE & EXPANDABLE)
    ============================================================ */
+.pdf-study-layout [hidden],
+.document-ai-panel[hidden],
+.pdf-empty-selection[hidden] {
+  display: none !important;
+}
+
 .document-ai-panel {
   width: 420px;
   min-width: 320px;
@@ -2675,7 +2709,23 @@ dialog.sr-modal::backdrop {
   .welcome-illustration {
     display: none;
   }
-  .document-ai-panel {
+  .pdf-study-topbar {
+    padding: 8px 14px;
+  }
+  .pdf-study-sidebar {
+    width: 60px;
+    padding: 12px 0;
+  }
+  .pdf-canvas-container {
+    padding: 16px 12px;
+  }
+  .pdf-study-layout [hidden],
+.document-ai-panel[hidden],
+.pdf-empty-selection[hidden] {
+  display: none !important;
+}
+
+.document-ai-panel {
     width: 100%;
     position: absolute;
     top: 0;
